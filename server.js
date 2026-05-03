@@ -1,6 +1,3 @@
-// ReclaimRight Backend
-// Node.js + Express backend for APP scam claim calculator and application form
-
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
@@ -11,14 +8,10 @@ const { v4: uuidv4 } = require('uuid');
 require('dotenv').config();
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = process.env.PORT || 10000;
 
 app.use(cors({
-  origin: [
-    'https://bisque-toad-822057.hostingersite.com',
-    'http://localhost:3000',
-    'http://localhost:5000'
-  ],
+  origin: '*',
   methods: ['GET', 'POST'],
   allowedHeaders: ['Content-Type']
 }));
@@ -33,9 +26,7 @@ if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir);
 if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir);
 
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
+  destination: (req, file, cb) => cb(null, uploadDir),
   filename: (req, file, cb) => {
     const safeName = file.originalname.replace(/[^a-zA-Z0-9.\-_]/g, '_');
     cb(null, `${Date.now()}-${uuidv4()}-${safeName}`);
@@ -47,34 +38,16 @@ const upload = multer({
   limits: {
     fileSize: 15 * 1024 * 1024,
     files: 10
-  },
-  fileFilter: (req, file, cb) => {
-    const allowed = [
-      'application/pdf',
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'application/msword',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'application/vnd.ms-excel',
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    ];
-
-    if (!allowed.includes(file.mimetype)) {
-      return cb(new Error('Only PDF, image, Word and Excel files are allowed.'));
-    }
-
-    cb(null, true);
   }
 });
 
 const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
+  host: process.env.SMTP_HOST || '',
   port: Number(process.env.SMTP_PORT || 587),
   secure: process.env.SMTP_SECURE === 'true',
   auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS
+    user: process.env.SMTP_USER || '',
+    pass: process.env.SMTP_PASS || ''
   }
 });
 
@@ -90,9 +63,16 @@ function calculateFee(amount, type = '') {
 
 function saveJson(filename, data) {
   const filePath = path.join(dataDir, filename);
-  const existing = fs.existsSync(filePath)
-    ? JSON.parse(fs.readFileSync(filePath, 'utf8'))
-    : [];
+
+  let existing = [];
+
+  if (fs.existsSync(filePath)) {
+    try {
+      existing = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      existing = [];
+    }
+  }
 
   existing.push(data);
   fs.writeFileSync(filePath, JSON.stringify(existing, null, 2));
@@ -107,39 +87,44 @@ app.get('/', (req, res) => {
 });
 
 app.post('/api/calculate-claim', (req, res) => {
-  const { name, email, phone, amountLost, scamType, paymentDate } = req.body;
-  const amount = Number(amountLost || 0);
+  try {
+    const { name, email, phone, amountLost, scamType, paymentDate } = req.body;
+    const amount = Number(amountLost || 0);
 
-  if (!amount || amount <= 0) {
-    return res.status(400).json({ error: 'Amount lost is required.' });
+    if (!amount || amount <= 0) {
+      return res.status(400).json({ error: 'Amount lost is required.' });
+    }
+
+    const fee = calculateFee(amount, scamType);
+    const estimatedNet = Math.max(amount - fee, 0);
+
+    const lead = {
+      id: uuidv4(),
+      name: name || '',
+      email: email || '',
+      phone: phone || '',
+      amountLost: amount,
+      scamType: scamType || '',
+      paymentDate: paymentDate || '',
+      supportFee: fee,
+      estimatedNet,
+      createdAt: new Date().toISOString()
+    };
+
+    saveJson('leads.json', lead);
+
+    res.json({
+      success: true,
+      leadId: lead.id,
+      reclaimAmount: amount,
+      supportFee: fee,
+      estimatedNet,
+      applicationUrl: `https://bisque-toad-822057.hostingersite.com/application.html?leadId=${lead.id}&amount=${amount}&fee=${fee}&net=${estimatedNet}&type=${encodeURIComponent(scamType || '')}`
+    });
+  } catch (error) {
+    console.error('Calculator error:', error);
+    res.status(500).json({ error: 'Calculator failed.' });
   }
-
-  const fee = calculateFee(amount, scamType);
-  const estimatedNet = Math.max(amount - fee, 0);
-
-  const lead = {
-    id: uuidv4(),
-    name: name || '',
-    email: email || '',
-    phone: phone || '',
-    amountLost: amount,
-    scamType: scamType || '',
-    paymentDate: paymentDate || '',
-    supportFee: fee,
-    estimatedNet,
-    createdAt: new Date().toISOString()
-  };
-
-  saveJson('leads.json', lead);
-
-  res.json({
-    success: true,
-    leadId: lead.id,
-    reclaimAmount: amount,
-    supportFee: fee,
-    estimatedNet,
-    applicationUrl: `https://bisque-toad-822057.hostingersite.com/application.html?leadId=${lead.id}&amount=${amount}&fee=${fee}&net=${estimatedNet}&type=${encodeURIComponent(scamType || '')}`
-  });
 });
 
 app.post('/api/application', upload.array('documents', 10), async (req, res) => {
@@ -179,33 +164,40 @@ app.post('/api/application', upload.array('documents', 10), async (req, res) => 
 
     saveJson('applications.json', application);
 
-    if (process.env.NOTIFY_EMAIL && process.env.SMTP_USER) {
-      await transporter.sendMail({
-        from: `ReclaimRight <${process.env.SMTP_USER}>`,
-        to: process.env.NOTIFY_EMAIL,
-        subject: `New Claim Application - ${application.fullName || 'Unknown Client'}`,
-        html: `
-          <h2>New Claim Application</h2>
-          <p><strong>Name:</strong> ${application.fullName}</p>
-          <p><strong>Email:</strong> ${application.email}</p>
-          <p><strong>Phone:</strong> ${application.phone}</p>
-          <p><strong>Bank / Platform:</strong> ${application.bankName}</p>
-          <p><strong>Amount Lost:</strong> £${application.amountLost}</p>
-          <p><strong>Scam Type:</strong> ${application.scamType}</p>
-          <p><strong>Payment Method:</strong> ${application.paymentMethod}</p>
-          <p><strong>Company Paid:</strong> ${application.companyPaid}</p>
-          <p><strong>Bank Warning:</strong> ${application.bankWarning}</p>
-          <p><strong>Reported To Bank:</strong> ${application.reportedToBank}</p>
-          <p><strong>Action Fraud / Police Ref:</strong> ${application.policeOrActionFraudRef}</p>
-          <p><strong>Details:</strong></p>
-          <p>${application.caseDetails}</p>
-          <p><strong>Documents Uploaded:</strong> ${files.length}</p>
-        `,
-        attachments: files.map(file => ({
-          filename: file.originalName,
-          path: file.path
-        }))
-      });
+    try {
+      if (process.env.NOTIFY_EMAIL && process.env.SMTP_USER && process.env.SMTP_PASS) {
+        await transporter.sendMail({
+          from: `ReclaimRight <${process.env.SMTP_USER}>`,
+          to: process.env.NOTIFY_EMAIL,
+          subject: `New Claim Application - ${application.fullName || 'Unknown Client'}`,
+          html: `
+            <h2>New Claim Application</h2>
+            <p><strong>Application ID:</strong> ${application.id}</p>
+            <p><strong>Name:</strong> ${application.fullName}</p>
+            <p><strong>Email:</strong> ${application.email}</p>
+            <p><strong>Phone:</strong> ${application.phone}</p>
+            <p><strong>Address:</strong> ${application.address}</p>
+            <p><strong>Bank / Platform:</strong> ${application.bankName}</p>
+            <p><strong>Amount Lost:</strong> £${application.amountLost}</p>
+            <p><strong>Scam Type:</strong> ${application.scamType}</p>
+            <p><strong>Payment Method:</strong> ${application.paymentMethod}</p>
+            <p><strong>Company Paid:</strong> ${application.companyPaid}</p>
+            <p><strong>How Contacted:</strong> ${application.howContacted}</p>
+            <p><strong>Bank Warning:</strong> ${application.bankWarning}</p>
+            <p><strong>Reported To Bank:</strong> ${application.reportedToBank}</p>
+            <p><strong>Action Fraud / Police Ref:</strong> ${application.policeOrActionFraudRef}</p>
+            <p><strong>Case Details:</strong></p>
+            <p>${application.caseDetails}</p>
+            <p><strong>Documents Uploaded:</strong> ${files.length}</p>
+          `,
+          attachments: files.map(file => ({
+            filename: file.originalName,
+            path: file.path
+          }))
+        });
+      }
+    } catch (emailError) {
+      console.log('Email failed, but application was saved:', emailError.message);
     }
 
     res.json({
@@ -213,49 +205,23 @@ app.post('/api/application', upload.array('documents', 10), async (req, res) => 
       applicationId: application.id,
       message: 'Application received successfully.'
     });
+
   } catch (error) {
-    console.error(error);
+    console.error('Application error:', error);
     res.status(500).json({ error: 'Application could not be submitted.' });
   }
 });
 
 app.use((error, req, res, next) => {
+  console.error('Upload/general error:', error);
+
   if (error instanceof multer.MulterError) {
     return res.status(400).json({ error: error.message });
   }
 
-  if (error) {
-    return res.status(400).json({ error: error.message });
-  }
-
-  next();
+  return res.status(400).json({ error: error.message || 'Request failed.' });
 });
 
 app.listen(PORT, () => {
   console.log(`ReclaimRight backend running on port ${PORT}`);
 });
-
-/*
-INSTALLATION
-
-1. Create folder:
-   mkdir reclaimright-backend
-   cd reclaimright-backend
-
-2. Create files:
-   server.js
-   package.json
-   .env
-
-3. Install:
-   npm install
-
-4. Run locally:
-   npm run dev
-
-5. Deploy to Render:
-   - New Web Service
-   - Build command: npm install
-   - Start command: npm start
-   - Add environment variables from .env
-*/
